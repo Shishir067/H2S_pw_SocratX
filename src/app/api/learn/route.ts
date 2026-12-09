@@ -1,5 +1,10 @@
 import { NextResponse } from "next/server";
-import { GoogleGenAI, type Content } from "@google/genai";
+import {
+  ApiError,
+  GoogleGenAI,
+  type Content,
+  type GenerateContentResponse,
+} from "@google/genai";
 import {
   deduplicateSources,
   extractGroundingSources,
@@ -9,7 +14,86 @@ import {
   type SocraticResponsePayload,
 } from "@/lib/learn";
 
-const MODEL_NAME = "gemini-2.5-flash";
+const MODEL_PRIORITY = [
+  "gemini-3.5-flash-lite",
+  "gemini-3-flash-preview",
+  "gemini-3.1-flash-lite",
+  "gemini-3.5-flash",
+] as const;
+
+const RETRYABLE_STATUSES = new Set([404, 429, 503]);
+
+function getRetryableStatus(err: unknown): number | null {
+  if (err instanceof ApiError && RETRYABLE_STATUSES.has(err.status)) {
+    return err.status;
+  }
+
+  if (err && typeof err === "object" && "status" in err) {
+    const status = (err as { status?: unknown }).status;
+    if (typeof status === "number" && RETRYABLE_STATUSES.has(status)) {
+      return status;
+    }
+  }
+
+  if (err instanceof Error) {
+    const match = err.message.match(/\b(404|429|503)\b/);
+    if (match) {
+      return Number(match[1]);
+    }
+  }
+
+  return null;
+}
+
+async function generateWithFallback(
+  ai: GoogleGenAI,
+  contents: Content[],
+  useGoogleSearch: boolean,
+): Promise<{ response: GenerateContentResponse | null; sawRateLimit: boolean }> {
+  let sawRateLimit = false;
+
+  for (let i = 0; i < MODEL_PRIORITY.length; i += 1) {
+    const model = MODEL_PRIORITY[i];
+    try {
+      const response = await ai.models.generateContent({
+        model,
+        contents,
+        config: useGoogleSearch
+          ? {
+              systemInstruction: SOCRATIC_SYSTEM_INSTRUCTION,
+              tools: [{ googleSearch: {} }],
+            }
+          : {
+              systemInstruction: SOCRATIC_SYSTEM_INSTRUCTION,
+            },
+      });
+      return { response, sawRateLimit };
+    } catch (err) {
+      const retryStatus = getRetryableStatus(err);
+      if (retryStatus === 429) {
+        sawRateLimit = true;
+      }
+
+      const hasNextModel = i < MODEL_PRIORITY.length - 1;
+      if (retryStatus !== null && hasNextModel) {
+        console.warn(
+          `[SocratX /api/learn] Model ${model} failed with status ${retryStatus}; retrying with ${MODEL_PRIORITY[i + 1]}.`,
+        );
+        continue;
+      }
+
+      const message =
+        err instanceof Error ? err.message : "Unknown upstream error";
+      console.error(
+        `[SocratX /api/learn] Gemini request failed (${model}):`,
+        message,
+      );
+      return { response: null, sawRateLimit };
+    }
+  }
+
+  return { response: null, sawRateLimit };
+}
 
 const SOCRATIC_SYSTEM_INSTRUCTION = `You are SocratX, a patient, insightful Socratic tutor. Your goal is to replace passive walls of text with active discovery.
 
@@ -91,18 +175,20 @@ export async function POST(request: Request) {
     },
   ];
 
-  try {
-    const ai = new GoogleGenAI({ apiKey });
-    const response = await ai.models.generateContent({
-      model: MODEL_NAME,
-      contents,
-      config: {
-        systemInstruction: SOCRATIC_SYSTEM_INSTRUCTION,
-        tools: [{ googleSearch: {} }],
-        temperature: 0.5,
-      },
-    });
+  const ai = new GoogleGenAI({ apiKey });
 
+  const groundedAttempt = await generateWithFallback(ai, contents, true);
+  let response = groundedAttempt.response;
+
+  if (!response && groundedAttempt.sawRateLimit) {
+    console.warn(
+      "[SocratX /api/learn] Grounded search hit quota/rate limit (429); retrying without Google Search grounding.",
+    );
+    const ungroundedAttempt = await generateWithFallback(ai, contents, false);
+    response = ungroundedAttempt.response;
+  }
+
+  if (response) {
     const rawText = response.text ?? "";
     const parsed = parseSocraticModelOutput(rawText);
     const groundingMetadata = response.candidates?.[0]?.groundingMetadata;
@@ -116,15 +202,13 @@ export async function POST(request: Request) {
     };
 
     return NextResponse.json(payload, { status: 200 });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : "Unknown upstream error";
-    console.error("[SocratX /api/learn] Gemini request failed:", message);
-    return NextResponse.json(
-      {
-        error:
-          "Unable to reach the Socratic tutor right now. Please try again in a moment.",
-      },
-      { status: 502 },
-    );
   }
+
+  return NextResponse.json(
+    {
+      error:
+        "Unable to reach the Socratic tutor right now. Please try again in a moment.",
+    },
+    { status: 502 },
+  );
 }
