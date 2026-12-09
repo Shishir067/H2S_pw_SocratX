@@ -2,13 +2,12 @@ export const MAX_PROMPT_LENGTH = 1000;
 export const MAX_HISTORY_TURNS = 12;
 
 export const MODEL_PRIORITY = [
-  "gemini-4-hydrogen",
-  "gemini-4-neon",
-  "gemini-4-carbon",
-  "gemini-3.8-flash",
-  "gemini-3-flash-preview",
   "gemini-3.5-flash-lite",
   "gemini-3.1-flash-lite",
+  "gemini-3-flash-preview",
+  "gemini-3.5-flash",
+  "gemini-3.6-flash",
+  "gemini-4-hydrogen",
 ] as const;
 
 export type ChatRole = "user" | "assistant";
@@ -585,7 +584,8 @@ export function classifyGeminiError(err: unknown): ClassifiedGeminiError {
 
   if (
     status === 503 ||
-    /unavailable|overloaded|high demand/i.test(message)
+    (err instanceof Error && err.name === "AbortError") ||
+    /unavailable|overloaded|high demand|aborted|timeout|etimedout/i.test(message)
   ) {
     return { retryable: true, kind: "overloaded", status: status ?? 503 };
   }
@@ -614,46 +614,56 @@ export interface FallbackExecutionOutcome {
   result: GenerateAttemptResult;
   model: string;
   usedGoogleSearch: boolean;
+  groundingDisabledReason?: GeminiErrorKind;
+}
+
+export interface FallbackExecutionOptions {
+  skipGoogleSearch?: boolean;
 }
 
 /**
- * Executes model generation with a single Google Search grounding attempt on
- * the first available model, then falls back cleanly across MODEL_PRIORITY
- * using structured JSON without wasting extra search calls.
+ * Executes model generation with at most one Google Search grounding attempt on
+ * the first available model (unless skipped), then falls back cleanly across
+ * MODEL_PRIORITY using structured JSON without wasting extra search calls.
  */
 export async function executeWithModelFallback(
   generate: (params: GenerateAttemptParams) => Promise<GenerateAttemptResult>,
   models: readonly string[] = MODEL_PRIORITY,
   onWarn?: (message: string) => void,
+  options: FallbackExecutionOptions = {},
 ): Promise<FallbackExecutionOutcome | null> {
   const unavailableModels = new Set<string>();
+  let groundingDisabledReason: GeminiErrorKind | undefined;
 
-  // Phase 1: Attempt Google Search grounding AT MOST ONCE on the first available model.
-  for (const model of models) {
-    try {
-      const result = await generate({ model, useGoogleSearch: true });
-      return { result, model, usedGoogleSearch: true };
-    } catch (err) {
-      const classified = classifyGeminiError(err);
-      if (classified.kind === "fatal") {
-        onWarn?.(`Fatal error on ${model} (status ${classified.status ?? "unknown"}).`);
-        return null;
-      }
+  if (!options.skipGoogleSearch) {
+    // Phase 1: Attempt Google Search grounding AT MOST ONCE on the first available model.
+    for (const model of models) {
+      try {
+        const result = await generate({ model, useGoogleSearch: true });
+        return { result, model, usedGoogleSearch: true };
+      } catch (err) {
+        const classified = classifyGeminiError(err);
+        if (classified.kind === "fatal") {
+          onWarn?.(`Fatal error on ${model} (status ${classified.status ?? "unknown"}).`);
+          return null;
+        }
 
-      if (classified.kind === "not_found") {
-        unavailableModels.add(model);
+        if (classified.kind === "not_found") {
+          unavailableModels.add(model);
+          onWarn?.(
+            `Model ${model} unavailable (${classified.status}); checking next model.`,
+          );
+          continue;
+        }
+
+        // The model was reachable, but grounded search failed (429 / 503 / unsupported).
+        // Stop attempting googleSearch immediately and fall back to structured JSON.
+        groundingDisabledReason = classified.kind;
         onWarn?.(
-          `Model ${model} unavailable (${classified.status}); checking next model.`,
+          `Grounded search on ${model} failed (${classified.kind}, status ${classified.status ?? "unknown"}); switching to structured JSON fallback.`,
         );
-        continue;
+        break;
       }
-
-      // The model was reachable, but grounded search failed (429 / 503 / unsupported).
-      // Stop attempting googleSearch immediately and fall back to structured JSON.
-      onWarn?.(
-        `Grounded search on ${model} failed (${classified.kind}, status ${classified.status ?? "unknown"}); switching to structured JSON fallback.`,
-      );
-      break;
     }
   }
 
@@ -665,7 +675,12 @@ export async function executeWithModelFallback(
 
     try {
       const result = await generate({ model, useGoogleSearch: false });
-      return { result, model, usedGoogleSearch: false };
+      return {
+        result,
+        model,
+        usedGoogleSearch: false,
+        groundingDisabledReason,
+      };
     } catch (err) {
       const classified = classifyGeminiError(err);
       if (!classified.retryable) {

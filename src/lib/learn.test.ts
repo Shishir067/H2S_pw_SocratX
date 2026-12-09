@@ -188,15 +188,14 @@ END_JSON`;
 });
 
 describe("MODEL_PRIORITY and executeWithModelFallback", () => {
-  it("orders Gemini 4 models ahead of Gemini 3 models", () => {
+  it("prioritizes stable free-tier Gemini 3 models with Gemini 4 Hydrogen backup", () => {
     assert.deepEqual(MODEL_PRIORITY, [
-      "gemini-4-hydrogen",
-      "gemini-4-neon",
-      "gemini-4-carbon",
-      "gemini-3.8-flash",
-      "gemini-3-flash-preview",
       "gemini-3.5-flash-lite",
       "gemini-3.1-flash-lite",
+      "gemini-3-flash-preview",
+      "gemini-3.5-flash",
+      "gemini-3.6-flash",
+      "gemini-4-hydrogen",
     ]);
   });
 
@@ -205,6 +204,10 @@ describe("MODEL_PRIORITY and executeWithModelFallback", () => {
     assert.equal(classifyGeminiError({ status: 429 }).kind, "rate_limit");
     assert.equal(classifyGeminiError({ status: 503 }).kind, "overloaded");
     assert.equal(classifyGeminiError({ status: 400 }).kind, "unsupported");
+    assert.equal(
+      classifyGeminiError(Object.assign(new Error("The operation was aborted"), { name: "AbortError" })).kind,
+      "overloaded",
+    );
     assert.equal(classifyGeminiError({ status: 401 }).retryable, false);
     assert.equal(classifyGeminiError({ status: 403 }).retryable, false);
   });
@@ -216,14 +219,13 @@ describe("MODEL_PRIORITY and executeWithModelFallback", () => {
       async ({ model, useGoogleSearch }) => {
         calls.push({ model, useGoogleSearch });
 
-        // Simulate Gemini 4 models not available on this key (404)
-        if (model.startsWith("gemini-4-")) {
+        if (model === "gemini-3.5-flash-lite") {
           throw Object.assign(new Error("Model not found"), { status: 404 });
         }
 
-        // First available model (gemini-3.8-flash) hits 429 on googleSearch,
+        // First available model (gemini-3.1-flash-lite) hits 429 on googleSearch,
         // and hits 503 on structured JSON, so fallback continues to gemini-3-flash-preview
-        if (model === "gemini-3.8-flash") {
+        if (model === "gemini-3.1-flash-lite") {
           throw Object.assign(
             new Error(useGoogleSearch ? "Quota 429" : "Overloaded 503"),
             { status: useGoogleSearch ? 429 : 503 },
@@ -238,17 +240,35 @@ describe("MODEL_PRIORITY and executeWithModelFallback", () => {
     assert.ok(outcome);
     assert.equal(outcome.model, "gemini-3-flash-preview");
     assert.equal(outcome.usedGoogleSearch, false);
+    assert.equal(outcome.groundingDisabledReason, "rate_limit");
 
     // Ensure googleSearch was NEVER retried after 429 on the first available model,
     // and 404 models were skipped during the structured JSON phase.
     assert.deepEqual(calls, [
-      { model: "gemini-4-hydrogen", useGoogleSearch: true },
-      { model: "gemini-4-neon", useGoogleSearch: true },
-      { model: "gemini-4-carbon", useGoogleSearch: true },
-      { model: "gemini-3.8-flash", useGoogleSearch: true },
-      { model: "gemini-3.8-flash", useGoogleSearch: false },
+      { model: "gemini-3.5-flash-lite", useGoogleSearch: true },
+      { model: "gemini-3.1-flash-lite", useGoogleSearch: true },
+      { model: "gemini-3.1-flash-lite", useGoogleSearch: false },
       { model: "gemini-3-flash-preview", useGoogleSearch: false },
     ]);
+  });
+
+  it("skips googleSearch completely when skipGoogleSearch option is enabled", async () => {
+    const calls: Array<{ model: string; useGoogleSearch: boolean }> = [];
+
+    const outcome = await executeWithModelFallback(
+      async ({ model, useGoogleSearch }) => {
+        calls.push({ model, useGoogleSearch });
+        return { text: '{"socraticReply":"Fast ungrounded reply! **Your Turn to Reason:** Why?"}' };
+      },
+      MODEL_PRIORITY,
+      undefined,
+      { skipGoogleSearch: true },
+    );
+
+    assert.ok(outcome);
+    assert.equal(outcome.model, "gemini-3.5-flash-lite");
+    assert.equal(outcome.usedGoogleSearch, false);
+    assert.deepEqual(calls, [{ model: "gemini-3.5-flash-lite", useGoogleSearch: false }]);
   });
 
   it("halts immediately on fatal auth errors (401/403) without retrying fallback models", async () => {
@@ -260,7 +280,7 @@ describe("MODEL_PRIORITY and executeWithModelFallback", () => {
     }, MODEL_PRIORITY);
 
     assert.equal(outcome, null);
-    assert.deepEqual(calls, ["gemini-4-hydrogen"]);
+    assert.deepEqual(calls, ["gemini-3.5-flash-lite"]);
   });
 
   it("returns null when all models exhaust retryable failures", async () => {
@@ -268,7 +288,7 @@ describe("MODEL_PRIORITY and executeWithModelFallback", () => {
       async () => {
         throw Object.assign(new Error("Rate limited"), { status: 429 });
       },
-      ["gemini-4-hydrogen", "gemini-3.8-flash"],
+      ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
     );
 
     assert.equal(outcome, null);

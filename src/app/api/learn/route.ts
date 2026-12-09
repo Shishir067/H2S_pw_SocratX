@@ -16,6 +16,22 @@ import {
   type SocraticResponsePayload,
 } from "@/lib/learn";
 
+const GROUNDING_COOLDOWN_MS = 5 * 60 * 1000;
+const GROUNDED_ATTEMPT_TIMEOUT_MS = 8_000;
+const MODEL_ATTEMPT_TIMEOUT_MS = 18_000;
+let groundingCooldownUntil = 0;
+
+function shouldSkipGoogleSearch(): boolean {
+  const mode = process.env.ENABLE_GOOGLE_SEARCH?.trim().toLowerCase();
+  if (mode === "false" || mode === "0") {
+    return true;
+  }
+  if (mode === "true" || mode === "1") {
+    return false;
+  }
+  return Date.now() < groundingCooldownUntil;
+}
+
 const SOCRATIC_RESPONSE_SCHEMA: Schema = {
   type: Type.OBJECT,
   properties: {
@@ -143,34 +159,55 @@ export async function POST(request: Request) {
   ];
 
   const ai = new GoogleGenAI({ apiKey });
+  const skipGoogleSearch = shouldSkipGoogleSearch();
 
   const outcome = await executeWithModelFallback(
     async ({ model, useGoogleSearch }) => {
-      const response = await ai.models.generateContent({
-        model,
-        contents,
-        config: useGoogleSearch
-          ? {
-              systemInstruction: GROUNDED_SYSTEM_INSTRUCTION,
-              tools: [{ googleSearch: {} }],
-            }
-          : {
-              systemInstruction: UNGROUNDED_SYSTEM_INSTRUCTION,
-              responseMimeType: "application/json",
-              responseSchema: SOCRATIC_RESPONSE_SCHEMA,
-            },
-      });
+      const controller = new AbortController();
+      const timeoutMs = useGoogleSearch
+        ? GROUNDED_ATTEMPT_TIMEOUT_MS
+        : MODEL_ATTEMPT_TIMEOUT_MS;
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-      return {
-        text: response.text ?? "",
-        groundingMetadata: response.candidates?.[0]?.groundingMetadata,
-      };
+      try {
+        const response = await ai.models.generateContent({
+          model,
+          contents,
+          config: useGoogleSearch
+            ? {
+                systemInstruction: GROUNDED_SYSTEM_INSTRUCTION,
+                tools: [{ googleSearch: {} }],
+                abortSignal: controller.signal,
+              }
+            : {
+                systemInstruction: UNGROUNDED_SYSTEM_INSTRUCTION,
+                responseMimeType: "application/json",
+                responseSchema: SOCRATIC_RESPONSE_SCHEMA,
+                abortSignal: controller.signal,
+              },
+        });
+
+        return {
+          text: response.text ?? "",
+          groundingMetadata: response.candidates?.[0]?.groundingMetadata,
+        };
+      } finally {
+        clearTimeout(timer);
+      }
     },
     MODEL_PRIORITY,
     (msg) => console.warn(`[SocratX /api/learn] ${msg}`),
+    { skipGoogleSearch },
   );
 
   if (outcome) {
+    if (
+      outcome.groundingDisabledReason === "rate_limit" ||
+      outcome.groundingDisabledReason === "unsupported"
+    ) {
+      groundingCooldownUntil = Date.now() + GROUNDING_COOLDOWN_MS;
+    }
+
     const parsed = parseSocraticModelOutput(outcome.result.text);
     const groundedSources = outcome.usedGoogleSearch
       ? extractGroundingSources(outcome.result.groundingMetadata)
