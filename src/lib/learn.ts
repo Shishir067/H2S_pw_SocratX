@@ -129,6 +129,20 @@ export function normalizeHttpUrl(rawUrl: unknown): string | null {
   }
 }
 
+const DELIMITER_TOKEN_REGEX =
+  /<<<\s*\/?(?:START_)?(?:END_)?JSON\s*>>>|\b(?:START_JSON|END_JSON)\b/gi;
+
+const SAFE_SOCRATIC_FALLBACK =
+  "Let's unpack that step by step! **Core ideas** are easiest to grasp when we connect them to something familiar.\n\n**Your Turn to Reason:** Based on what you already know, what part of this concept feels clearest or most surprising to you?";
+
+function stripDelimitersAndFences(rawText: string): string {
+  return sanitizeText(rawText)
+    .replace(DELIMITER_TOKEN_REGEX, "")
+    .replace(/```(?:json)?/gi, "")
+    .replace(/```/g, "")
+    .trim();
+}
+
 /**
  * Strips markdown code fences and custom delimiters to isolate a JSON object.
  */
@@ -136,7 +150,7 @@ function extractJsonCandidate(rawText: string): string {
   const trimmed = rawText.trim();
 
   const delimiterMatch = trimmed.match(
-    /<<<JSON>>>([\s\S]*?)<<<END_JSON>>>/i,
+    /(?:<<<\s*(?:START_)?JSON\s*>>>|\bSTART_JSON\b)([\s\S]*?)(?:<<<\s*END_JSON\s*>>>|\bEND_JSON\b)/i,
   );
   if (delimiterMatch?.[1]) {
     return delimiterMatch[1].trim();
@@ -147,13 +161,98 @@ function extractJsonCandidate(rawText: string): string {
     return fenceMatch[1].trim();
   }
 
-  const firstBrace = trimmed.indexOf("{");
-  const lastBrace = trimmed.lastIndexOf("}");
+  const cleaned = stripDelimitersAndFences(trimmed);
+  const firstBrace = cleaned.indexOf("{");
+  const lastBrace = cleaned.lastIndexOf("}");
   if (firstBrace !== -1 && lastBrace > firstBrace) {
-    return trimmed.slice(firstBrace, lastBrace + 1);
+    return cleaned.slice(firstBrace, lastBrace + 1);
   }
 
-  return trimmed;
+  return cleaned;
+}
+
+function unescapeJsonString(value: string): string {
+  return value
+    .replace(/\\n/g, "\n")
+    .replace(/\\r/g, "")
+    .replace(/\\t/g, "\t")
+    .replace(/\\"/g, '"')
+    .replace(/\\\\/g, "\\");
+}
+
+function looksLikeMalformedJson(rawText: string): boolean {
+  const trimmed = rawText.trim();
+  return (
+    trimmed.startsWith("{") ||
+    trimmed.startsWith("[") ||
+    /```json/i.test(trimmed) ||
+    DELIMITER_TOKEN_REGEX.test(trimmed) ||
+    /"(?:socraticReply|summaryBullets|definitions|sources)"\s*:/i.test(trimmed)
+  );
+}
+
+function extractFallbackFieldsFromMalformedJson(rawText: string): {
+  socraticReply: string | null;
+  summaryBullets: string[];
+  definitions: DefinitionItem[];
+  sources: SourceItem[];
+} {
+  const replyMatch = rawText.match(
+    /"socraticReply"\s*:\s*"((?:[^"\\]|\\.)*)(?:"|$)/s,
+  );
+  const socraticReply = replyMatch?.[1]
+    ? stripDelimitersAndFences(unescapeJsonString(replyMatch[1]))
+    : null;
+
+  const bulletsMatch = rawText.match(
+    /"summaryBullets"\s*:\s*\[([\s\S]*?)(?:\]|$)/,
+  );
+  const summaryBullets: string[] = [];
+  if (bulletsMatch?.[1]) {
+    const itemRegex = /"((?:[^"\\]|\\.)+)"/g;
+    let m: RegExpExecArray | null;
+    while ((m = itemRegex.exec(bulletsMatch[1])) !== null) {
+      const cleaned = sanitizeText(unescapeJsonString(m[1]));
+      if (cleaned) {
+        summaryBullets.push(cleaned);
+      }
+      if (summaryBullets.length >= 5) {
+        break;
+      }
+    }
+  }
+
+  const definitions: DefinitionItem[] = [];
+  const defRegex =
+    /\{\s*"term"\s*:\s*"((?:[^"\\]|\\.)+)"\s*,\s*"meaning"\s*:\s*"((?:[^"\\]|\\.)+)"\s*\}/g;
+  let defMatch: RegExpExecArray | null;
+  while ((defMatch = defRegex.exec(rawText)) !== null) {
+    definitions.push({
+      term: sanitizeText(unescapeJsonString(defMatch[1])),
+      meaning: sanitizeText(unescapeJsonString(defMatch[2])),
+    });
+  }
+
+  const sources: SourceItem[] = [];
+  const srcRegex =
+    /\{\s*"title"\s*:\s*"((?:[^"\\]|\\.)+)"\s*,\s*"url"\s*:\s*"((?:[^"\\]|\\.)+)"\s*\}/g;
+  let srcMatch: RegExpExecArray | null;
+  while ((srcMatch = srcRegex.exec(rawText)) !== null) {
+    const url = normalizeHttpUrl(unescapeJsonString(srcMatch[2]));
+    if (url) {
+      sources.push({
+        title: sanitizeText(unescapeJsonString(srcMatch[1])) || new URL(url).hostname,
+        url,
+      });
+    }
+  }
+
+  return {
+    socraticReply: socraticReply || null,
+    summaryBullets: normalizeStringList(summaryBullets, 5),
+    definitions: normalizeDefinitions(definitions),
+    sources: deduplicateSources(sources),
+  };
 }
 
 function normalizeStringList(raw: unknown, maxItems = 5): string[] {
@@ -248,18 +347,12 @@ function normalizeModelSources(raw: unknown): SourceItem[] {
 }
 
 /**
- * Safely parses structured Socratic JSON returned by Gemini, falling back to
- * plain text if the model returns prose or malformed JSON.
+ * Safely parses structured Socratic JSON returned by Gemini, recovering
+ * socraticReply from malformed JSON so raw JSON syntax or delimiters never leak.
  */
 export function parseSocraticModelOutput(
   rawText: string,
 ): SocraticResponsePayload {
-  const cleanedRaw = sanitizeText(rawText)
-    .replace(/<<<\/?JSON>>>|<<<END_JSON>>>/gi, "")
-    .replace(/^```(?:json)?\s*/i, "")
-    .replace(/\s*```$/i, "")
-    .trim();
-
   const candidate = extractJsonCandidate(rawText);
 
   try {
@@ -267,30 +360,47 @@ export function parseSocraticModelOutput(
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       const reply =
         typeof parsed.socraticReply === "string"
-          ? sanitizeText(parsed.socraticReply)
+          ? stripDelimitersAndFences(parsed.socraticReply)
           : "";
 
       return {
-        socraticReply:
-          reply ||
-          cleanedRaw ||
-          "Let's explore that step by step. What aspect of this concept feels clearest to you so far?",
+        socraticReply: reply || SAFE_SOCRATIC_FALLBACK,
         summaryBullets: normalizeStringList(parsed.summaryBullets, 5),
         definitions: normalizeDefinitions(parsed.definitions),
         sources: normalizeModelSources(parsed.sources),
       };
     }
   } catch {
-    // Fall through to plain-text fallback
+    // Fall through to resilient recovery
+  }
+
+  const recovered = extractFallbackFieldsFromMalformedJson(rawText);
+  if (recovered.socraticReply) {
+    return {
+      socraticReply: recovered.socraticReply,
+      summaryBullets: recovered.summaryBullets,
+      definitions: recovered.definitions,
+      sources: recovered.sources,
+    };
+  }
+
+  if (!looksLikeMalformedJson(rawText)) {
+    const plainProse = stripDelimitersAndFences(rawText);
+    if (plainProse) {
+      return {
+        socraticReply: plainProse,
+        summaryBullets: [],
+        definitions: [],
+        sources: [],
+      };
+    }
   }
 
   return {
-    socraticReply:
-      cleanedRaw ||
-      "Let's explore that together. What is your current intuition about how this works?",
-    summaryBullets: [],
-    definitions: [],
-    sources: [],
+    socraticReply: SAFE_SOCRATIC_FALLBACK,
+    summaryBullets: recovered.summaryBullets,
+    definitions: recovered.definitions,
+    sources: recovered.sources,
   };
 }
 

@@ -116,13 +116,46 @@ describe("parseSocraticModelOutput", () => {
     assert.deepEqual(parsed.definitions, []);
   });
 
-  it("falls back gracefully to plain text when JSON is malformed", () => {
-    const raw = "```json\n{ broken json: [";
+  it("recovers socraticReply via regex when JSON is truncated or malformed without leaking delimiters", () => {
+    const raw = `START_JSON
+{
+  "socraticReply": "Great question! Think of **entanglement** like two linked dice.\\n\\n**Your Turn to Reason:** Why does measuring one affect what you know about the other?",
+  "summaryBullets": ["Entangled particles share a quantum state", "Measurement reveals correlated outcomes"],
+  "definitions": [{"term": "Qubit", "meaning": "A quantum bit that can exist in superposition."}],
+  "sources": [
+END_JSON`;
+
     const parsed = parseSocraticModelOutput(raw);
-    assert.equal(parsed.socraticReply, "{ broken json: [");
-    assert.deepEqual(parsed.summaryBullets, []);
-    assert.deepEqual(parsed.definitions, []);
-    assert.deepEqual(parsed.sources, []);
+    assert.equal(
+      parsed.socraticReply,
+      "Great question! Think of **entanglement** like two linked dice.\n\n**Your Turn to Reason:** Why does measuring one affect what you know about the other?",
+    );
+    assert.equal(parsed.socraticReply.includes("START_JSON"), false);
+    assert.equal(parsed.socraticReply.includes("END_JSON"), false);
+    assert.equal(parsed.socraticReply.includes("{"), false);
+    assert.deepEqual(parsed.summaryBullets, [
+      "Entangled particles share a quantum state",
+      "Measurement reveals correlated outcomes",
+    ]);
+    assert.deepEqual(parsed.definitions, [
+      { term: "Qubit", meaning: "A quantum bit that can exist in superposition." },
+    ]);
+  });
+
+  it("never leaks raw JSON syntax or delimiters when malformed JSON has no socraticReply", () => {
+    const raw = "<<<START_JSON>>>\n```json\n{ broken json: [ END_JSON";
+    const parsed = parseSocraticModelOutput(raw);
+    assert.equal(parsed.socraticReply.includes("{"), false);
+    assert.equal(parsed.socraticReply.includes("START_JSON"), false);
+    assert.equal(parsed.socraticReply.includes("END_JSON"), false);
+    assert.equal(parsed.socraticReply.includes("```"), false);
+    assert.ok(parsed.socraticReply.length > 0);
+  });
+
+  it("preserves clean plain prose when the model omits JSON completely", () => {
+    const raw = "Let's explore how gravity bends spacetime. What happens near a massive star?";
+    const parsed = parseSocraticModelOutput(raw);
+    assert.equal(parsed.socraticReply, raw);
   });
 });
 
