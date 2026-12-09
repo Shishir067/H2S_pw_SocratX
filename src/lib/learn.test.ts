@@ -2,7 +2,10 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   MAX_PROMPT_LENGTH,
+  MODEL_PRIORITY,
+  classifyGeminiError,
   deduplicateSources,
+  executeWithModelFallback,
   extractGroundingSources,
   mergeDefinitions,
   normalizeHistory,
@@ -156,6 +159,119 @@ END_JSON`;
     const raw = "Let's explore how gravity bends spacetime. What happens near a massive star?";
     const parsed = parseSocraticModelOutput(raw);
     assert.equal(parsed.socraticReply, raw);
+  });
+
+  it("supports deeper structured Socratic Markdown with **Your Turn to Reason:** and alias keys", () => {
+    const raw = JSON.stringify({
+      reply:
+        "### Core Intuition & Mental Model\nImagine **backpropagation** like adjusting knobs on a sound mixer.\n\n**Step-by-Step Mechanism:** Each layer passes error backward.\n\n**Concrete Example or Edge Case:** If learning rate is too high, weights overshoot.\n\n**Your Turn to Reason:** What happens if all weights start at zero?",
+      rollingSummary: [
+        "Backpropagation assigns blame across layers.",
+        "Learning rate controls update step size.",
+      ],
+      keyDefinitions: [
+        { term: "Gradient", meaning: "Slope indicating how error changes with weight." },
+      ],
+      sources: [{ title: "Deep Learning Book", url: "https://www.deeplearningbook.org/" }],
+    });
+
+    const parsed = parseSocraticModelOutput(raw);
+    assert.ok(parsed.socraticReply.includes("**Core Intuition & Mental Model**") === false);
+    assert.ok(parsed.socraticReply.includes("### Core Intuition & Mental Model"));
+    assert.ok(parsed.socraticReply.includes("**Step-by-Step Mechanism:**"));
+    assert.ok(parsed.socraticReply.includes("**Concrete Example or Edge Case:**"));
+    assert.ok(parsed.socraticReply.includes("**Your Turn to Reason:**"));
+    assert.equal(parsed.summaryBullets.length, 2);
+    assert.equal(parsed.definitions[0]?.term, "Gradient");
+    assert.equal(parsed.sources[0]?.url, "https://www.deeplearningbook.org/");
+  });
+});
+
+describe("MODEL_PRIORITY and executeWithModelFallback", () => {
+  it("orders Gemini 4 models ahead of Gemini 3 models", () => {
+    assert.deepEqual(MODEL_PRIORITY, [
+      "gemini-4-hydrogen",
+      "gemini-4-neon",
+      "gemini-4-carbon",
+      "gemini-3.8-flash",
+      "gemini-3-flash-preview",
+      "gemini-3.5-flash-lite",
+      "gemini-3.1-flash-lite",
+    ]);
+  });
+
+  it("classifies 404, 429, 503, and 400 as retryable and 401/403 as fatal", () => {
+    assert.equal(classifyGeminiError({ status: 404 }).kind, "not_found");
+    assert.equal(classifyGeminiError({ status: 429 }).kind, "rate_limit");
+    assert.equal(classifyGeminiError({ status: 503 }).kind, "overloaded");
+    assert.equal(classifyGeminiError({ status: 400 }).kind, "unsupported");
+    assert.equal(classifyGeminiError({ status: 401 }).retryable, false);
+    assert.equal(classifyGeminiError({ status: 403 }).retryable, false);
+  });
+
+  it("attempts googleSearch at most once on first available model then falls back to structured JSON", async () => {
+    const calls: Array<{ model: string; useGoogleSearch: boolean }> = [];
+
+    const outcome = await executeWithModelFallback(
+      async ({ model, useGoogleSearch }) => {
+        calls.push({ model, useGoogleSearch });
+
+        // Simulate Gemini 4 models not available on this key (404)
+        if (model.startsWith("gemini-4-")) {
+          throw Object.assign(new Error("Model not found"), { status: 404 });
+        }
+
+        // First available model (gemini-3.8-flash) hits 429 on googleSearch,
+        // and hits 503 on structured JSON, so fallback continues to gemini-3-flash-preview
+        if (model === "gemini-3.8-flash") {
+          throw Object.assign(
+            new Error(useGoogleSearch ? "Quota 429" : "Overloaded 503"),
+            { status: useGoogleSearch ? 429 : 503 },
+          );
+        }
+
+        return { text: '{"socraticReply":"Success! **Your Turn to Reason:** Why?"}' };
+      },
+      MODEL_PRIORITY,
+    );
+
+    assert.ok(outcome);
+    assert.equal(outcome.model, "gemini-3-flash-preview");
+    assert.equal(outcome.usedGoogleSearch, false);
+
+    // Ensure googleSearch was NEVER retried after 429 on the first available model,
+    // and 404 models were skipped during the structured JSON phase.
+    assert.deepEqual(calls, [
+      { model: "gemini-4-hydrogen", useGoogleSearch: true },
+      { model: "gemini-4-neon", useGoogleSearch: true },
+      { model: "gemini-4-carbon", useGoogleSearch: true },
+      { model: "gemini-3.8-flash", useGoogleSearch: true },
+      { model: "gemini-3.8-flash", useGoogleSearch: false },
+      { model: "gemini-3-flash-preview", useGoogleSearch: false },
+    ]);
+  });
+
+  it("halts immediately on fatal auth errors (401/403) without retrying fallback models", async () => {
+    const calls: string[] = [];
+
+    const outcome = await executeWithModelFallback(async ({ model }) => {
+      calls.push(model);
+      throw Object.assign(new Error("Unauthorized"), { status: 401 });
+    }, MODEL_PRIORITY);
+
+    assert.equal(outcome, null);
+    assert.deepEqual(calls, ["gemini-4-hydrogen"]);
+  });
+
+  it("returns null when all models exhaust retryable failures", async () => {
+    const outcome = await executeWithModelFallback(
+      async () => {
+        throw Object.assign(new Error("Rate limited"), { status: 429 });
+      },
+      ["gemini-4-hydrogen", "gemini-3.8-flash"],
+    );
+
+    assert.equal(outcome, null);
   });
 });
 

@@ -86,7 +86,10 @@ export function KnowledgeCompanion({
             Grounded web references from Google Search will appear here as you explore a topic.
           </p>
         ) : (
-          <ul className="space-y-2">
+          <ul
+            aria-label="Verified web sources"
+            className="max-h-52 space-y-2 overflow-y-auto pr-1"
+          >
             {sources.map((source) => (
               <li key={source.url}>
                 <a
@@ -162,7 +165,10 @@ export function KnowledgeCompanion({
             Core terms introduced during your Socratic dialogue will be collected here.
           </p>
         ) : (
-          <dl className="space-y-2.5">
+          <dl
+            aria-label="Key glossary definitions"
+            className="max-h-56 space-y-2 overflow-y-auto pr-1"
+          >
             {definitions.map((item) => (
               <div
                 key={item.term.toLowerCase()}
@@ -220,7 +226,10 @@ export function KnowledgeCompanion({
             Concise takeaways from each step of the conversation will build up here.
           </p>
         ) : (
-          <ul className="space-y-2">
+          <ul
+            aria-label="Cumulative takeaway summary"
+            className="max-h-56 space-y-2 overflow-y-auto pr-1"
+          >
             {summaryBullets.map((bullet, idx) => (
               <li
                 key={`${idx}-${bullet.slice(0, 24)}`}

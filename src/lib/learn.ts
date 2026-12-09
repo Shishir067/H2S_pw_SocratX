@@ -1,6 +1,16 @@
 export const MAX_PROMPT_LENGTH = 1000;
 export const MAX_HISTORY_TURNS = 12;
 
+export const MODEL_PRIORITY = [
+  "gemini-4-hydrogen",
+  "gemini-4-neon",
+  "gemini-4-carbon",
+  "gemini-3.8-flash",
+  "gemini-3-flash-preview",
+  "gemini-3.5-flash-lite",
+  "gemini-3.1-flash-lite",
+] as const;
+
 export type ChatRole = "user" | "assistant";
 
 export interface ChatMessage {
@@ -133,7 +143,7 @@ const DELIMITER_TOKEN_REGEX =
   /<<<\s*\/?(?:START_)?(?:END_)?JSON\s*>>>|\b(?:START_JSON|END_JSON)\b/gi;
 
 const SAFE_SOCRATIC_FALLBACK =
-  "Let's unpack that step by step! **Core ideas** are easiest to grasp when we connect them to something familiar.\n\n**Your Turn to Reason:** Based on what you already know, what part of this concept feels clearest or most surprising to you?";
+  "Let's unpack that step by step! **Core ideas** are easiest to grasp when we trace how the pieces interact from first principles.\n\n**Your Turn to Reason:** Based on what you already know, what part of this mechanism feels clearest or most surprising to you?";
 
 function stripDelimitersAndFences(rawText: string): string {
   return sanitizeText(rawText)
@@ -186,8 +196,12 @@ function looksLikeMalformedJson(rawText: string): boolean {
     trimmed.startsWith("{") ||
     trimmed.startsWith("[") ||
     /```json/i.test(trimmed) ||
-    DELIMITER_TOKEN_REGEX.test(trimmed) ||
-    /"(?:socraticReply|summaryBullets|definitions|sources)"\s*:/i.test(trimmed)
+    /<<<\s*\/?(?:START_)?(?:END_)?JSON\s*>>>|\b(?:START_JSON|END_JSON)\b/i.test(
+      trimmed,
+    ) ||
+    /"(?:socraticReply|reply|summaryBullets|rollingSummary|definitions|keyDefinitions|sources)"\s*:/i.test(
+      trimmed,
+    )
   );
 }
 
@@ -198,14 +212,14 @@ function extractFallbackFieldsFromMalformedJson(rawText: string): {
   sources: SourceItem[];
 } {
   const replyMatch = rawText.match(
-    /"socraticReply"\s*:\s*"((?:[^"\\]|\\.)*)(?:"|$)/s,
+    /"(?:socraticReply|reply)"\s*:\s*"((?:[^"\\]|\\.)*)(?:"|$)/s,
   );
   const socraticReply = replyMatch?.[1]
     ? stripDelimitersAndFences(unescapeJsonString(replyMatch[1]))
     : null;
 
   const bulletsMatch = rawText.match(
-    /"summaryBullets"\s*:\s*\[([\s\S]*?)(?:\]|$)/,
+    /"(?:summaryBullets|rollingSummary)"\s*:\s*\[([\s\S]*?)(?:\]|$)/,
   );
   const summaryBullets: string[] = [];
   if (bulletsMatch?.[1]) {
@@ -241,7 +255,9 @@ function extractFallbackFieldsFromMalformedJson(rawText: string): {
     const url = normalizeHttpUrl(unescapeJsonString(srcMatch[2]));
     if (url) {
       sources.push({
-        title: sanitizeText(unescapeJsonString(srcMatch[1])) || new URL(url).hostname,
+        title:
+          sanitizeText(unescapeJsonString(srcMatch[1])) ||
+          new URL(url).hostname,
         url,
       });
     }
@@ -335,7 +351,8 @@ function normalizeModelSources(raw: unknown): SourceItem[] {
       continue;
     }
 
-    const rawTitle = typeof record.title === "string" ? sanitizeText(record.title) : "";
+    const rawTitle =
+      typeof record.title === "string" ? sanitizeText(record.title) : "";
     const fallbackTitle = new URL(normalizedUrl).hostname;
     items.push({
       title: rawTitle || fallbackTitle,
@@ -358,15 +375,25 @@ export function parseSocraticModelOutput(
   try {
     const parsed = JSON.parse(candidate) as Record<string, unknown>;
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      const reply =
+      const rawReply =
         typeof parsed.socraticReply === "string"
-          ? stripDelimitersAndFences(parsed.socraticReply)
-          : "";
+          ? parsed.socraticReply
+          : typeof parsed.reply === "string"
+            ? parsed.reply
+            : "";
+      const reply = rawReply ? stripDelimitersAndFences(rawReply) : "";
+
+      const rawBullets = Array.isArray(parsed.summaryBullets)
+        ? parsed.summaryBullets
+        : parsed.rollingSummary;
+      const rawDefs = Array.isArray(parsed.definitions)
+        ? parsed.definitions
+        : parsed.keyDefinitions;
 
       return {
         socraticReply: reply || SAFE_SOCRATIC_FALLBACK,
-        summaryBullets: normalizeStringList(parsed.summaryBullets, 5),
-        definitions: normalizeDefinitions(parsed.definitions),
+        summaryBullets: normalizeStringList(rawBullets, 5),
+        definitions: normalizeDefinitions(rawDefs),
         sources: normalizeModelSources(parsed.sources),
       };
     }
@@ -501,4 +528,156 @@ export function mergeDefinitions(
   }
 
   return Array.from(byTerm.values());
+}
+
+export type GeminiErrorKind =
+  | "not_found"
+  | "rate_limit"
+  | "overloaded"
+  | "unsupported"
+  | "fatal";
+
+export interface ClassifiedGeminiError {
+  retryable: boolean;
+  kind: GeminiErrorKind;
+  status: number | null;
+}
+
+/**
+ * Classifies Gemini SDK/HTTP errors to decide whether to skip/fallback or abort.
+ */
+export function classifyGeminiError(err: unknown): ClassifiedGeminiError {
+  let status: number | null = null;
+  if (err && typeof err === "object" && "status" in err) {
+    const rawStatus = (err as { status?: unknown }).status;
+    if (typeof rawStatus === "number" && Number.isFinite(rawStatus)) {
+      status = rawStatus;
+    }
+  }
+
+  const message =
+    err instanceof Error ? err.message : typeof err === "string" ? err : "";
+
+  if (status === null) {
+    const match = message.match(/\b(400|401|403|404|429|503)\b/);
+    if (match) {
+      status = Number(match[1]);
+    }
+  }
+
+  if (status === 401 || status === 403) {
+    return { retryable: false, kind: "fatal", status };
+  }
+
+  if (
+    status === 404 ||
+    /not[_ ]found|no longer available|does not exist/i.test(message)
+  ) {
+    return { retryable: true, kind: "not_found", status: status ?? 404 };
+  }
+
+  if (
+    status === 429 ||
+    /resource_exhausted|quota|rate[- ]?limit/i.test(message)
+  ) {
+    return { retryable: true, kind: "rate_limit", status: status ?? 429 };
+  }
+
+  if (
+    status === 503 ||
+    /unavailable|overloaded|high demand/i.test(message)
+  ) {
+    return { retryable: true, kind: "overloaded", status: status ?? 503 };
+  }
+
+  if (
+    status === 400 ||
+    /unsupported|not supported|invalid_argument/i.test(message)
+  ) {
+    return { retryable: true, kind: "unsupported", status: status ?? 400 };
+  }
+
+  return { retryable: false, kind: "fatal", status };
+}
+
+export interface GenerateAttemptParams {
+  model: string;
+  useGoogleSearch: boolean;
+}
+
+export interface GenerateAttemptResult {
+  text: string;
+  groundingMetadata?: unknown;
+}
+
+export interface FallbackExecutionOutcome {
+  result: GenerateAttemptResult;
+  model: string;
+  usedGoogleSearch: boolean;
+}
+
+/**
+ * Executes model generation with a single Google Search grounding attempt on
+ * the first available model, then falls back cleanly across MODEL_PRIORITY
+ * using structured JSON without wasting extra search calls.
+ */
+export async function executeWithModelFallback(
+  generate: (params: GenerateAttemptParams) => Promise<GenerateAttemptResult>,
+  models: readonly string[] = MODEL_PRIORITY,
+  onWarn?: (message: string) => void,
+): Promise<FallbackExecutionOutcome | null> {
+  const unavailableModels = new Set<string>();
+
+  // Phase 1: Attempt Google Search grounding AT MOST ONCE on the first available model.
+  for (const model of models) {
+    try {
+      const result = await generate({ model, useGoogleSearch: true });
+      return { result, model, usedGoogleSearch: true };
+    } catch (err) {
+      const classified = classifyGeminiError(err);
+      if (classified.kind === "fatal") {
+        onWarn?.(`Fatal error on ${model} (status ${classified.status ?? "unknown"}).`);
+        return null;
+      }
+
+      if (classified.kind === "not_found") {
+        unavailableModels.add(model);
+        onWarn?.(
+          `Model ${model} unavailable (${classified.status}); checking next model.`,
+        );
+        continue;
+      }
+
+      // The model was reachable, but grounded search failed (429 / 503 / unsupported).
+      // Stop attempting googleSearch immediately and fall back to structured JSON.
+      onWarn?.(
+        `Grounded search on ${model} failed (${classified.kind}, status ${classified.status ?? "unknown"}); switching to structured JSON fallback.`,
+      );
+      break;
+    }
+  }
+
+  // Phase 2: Structured JSON fallback across remaining available models.
+  for (const model of models) {
+    if (unavailableModels.has(model)) {
+      continue;
+    }
+
+    try {
+      const result = await generate({ model, useGoogleSearch: false });
+      return { result, model, usedGoogleSearch: false };
+    } catch (err) {
+      const classified = classifyGeminiError(err);
+      if (!classified.retryable) {
+        onWarn?.(`Fatal error on ${model} (status ${classified.status ?? "unknown"}).`);
+        return null;
+      }
+
+      onWarn?.(
+        `Structured JSON fallback on ${model} failed (${classified.kind}, status ${classified.status ?? "unknown"}); trying next model.`,
+      );
+    }
+  }
+
+  return null;
 }

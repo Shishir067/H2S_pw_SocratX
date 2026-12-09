@@ -66,6 +66,18 @@ export function MarkdownText({ content }: MarkdownTextProps) {
           return null;
         }
 
+        if (lines.length === 1 && /^#{1,3}\s+/.test(lines[0])) {
+          const headingText = lines[0].replace(/^#{1,3}\s+/, "");
+          return (
+            <h4
+              key={`heading-${blockIdx}`}
+              className="pt-1 text-sm font-bold text-indigo-950"
+            >
+              {renderInline(headingText, `h-${blockIdx}`)}
+            </h4>
+          );
+        }
+
         const isBulletList = lines.every((line) => /^[-*]\s+/.test(line));
         if (isBulletList) {
           return (
@@ -97,7 +109,10 @@ export function MarkdownText({ content }: MarkdownTextProps) {
             {lines.map((line, lineIdx) => (
               <React.Fragment key={`p-${blockIdx}-${lineIdx}`}>
                 {lineIdx > 0 && <br />}
-                {renderInline(line, `p-${blockIdx}-${lineIdx}`)}
+                {renderInline(
+                  line.replace(/^#{1,3}\s+/, ""),
+                  `p-${blockIdx}-${lineIdx}`,
+                )}
               </React.Fragment>
             ))}
           </p>

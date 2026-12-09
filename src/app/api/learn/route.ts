@@ -1,14 +1,14 @@
 import { NextResponse } from "next/server";
 import {
-  ApiError,
   GoogleGenAI,
   Type,
   type Content,
-  type GenerateContentResponse,
   type Schema,
 } from "@google/genai";
 import {
+  MODEL_PRIORITY,
   deduplicateSources,
+  executeWithModelFallback,
   extractGroundingSources,
   normalizeHistory,
   parseSocraticModelOutput,
@@ -16,26 +16,19 @@ import {
   type SocraticResponsePayload,
 } from "@/lib/learn";
 
-const MODEL_PRIORITY = [
-  "gemini-3.5-flash-lite",
-  "gemini-3.1-flash-lite",
-  "gemini-3-flash-preview",
-] as const;
-
-const RETRYABLE_STATUSES = new Set([404, 429, 503]);
-
 const SOCRATIC_RESPONSE_SCHEMA: Schema = {
   type: Type.OBJECT,
   properties: {
     socraticReply: {
       type: Type.STRING,
       description:
-        "80-120 word Markdown reply acknowledging the learner, explaining core intuition in 3-4 sentences with **bolded key terms** and a concrete real-world analogy, and ending with '**Your Turn to Reason:** <single guiding question>'.",
+        "Substantive, well-structured Markdown reply (~160-240 words) with **Core Intuition & Mental Model**, **Step-by-Step Mechanism**, **Concrete Example or Edge Case**, and ending with '**Your Turn to Reason:** <single guiding question or micro-challenge>'.",
     },
     summaryBullets: {
       type: Type.ARRAY,
       items: { type: Type.STRING },
-      description: "Exactly 3 concise takeaway bullets learned in this turn.",
+      description:
+        "3 concise, cumulative takeaway bullets summarizing the key ideas learned in this turn.",
     },
     definitions: {
       type: Type.ARRAY,
@@ -47,7 +40,8 @@ const SOCRATIC_RESPONSE_SCHEMA: Schema = {
         },
         required: ["term", "meaning"],
       },
-      description: "2 to 3 key terms with 1-sentence beginner-friendly meanings.",
+      description:
+        "2 to 3 crisp, accurate key terms with 1-sentence simple meanings.",
     },
     sources: {
       type: Type.ARRAY,
@@ -66,16 +60,18 @@ const SOCRATIC_RESPONSE_SCHEMA: Schema = {
   required: ["socraticReply", "summaryBullets", "definitions", "sources"],
 };
 
-const CORE_PEDAGOGY_PROMPT = `You are SocratX, an engaging, insightful Socratic tutor. Your goal is to replace passive walls of text with active discovery.
+const CORE_PEDAGOGY_PROMPT = `You are SocratX, a deeply insightful Socratic tutor. Your goal is to replace passive answer-dumping with substantive, structured intuition that prompts active reasoning.
 
-Follow this 3-part Socratic structure in "socraticReply" (around 80 to 120 words of clean Markdown):
-1. Briefly acknowledge the learner's question or evaluate their previous answer with genuine encouragement.
-2. Explain the core intuition clearly in 3 to 4 sentences using **bolded key terms** and one concrete, everyday real-world analogy (never dump the entire topic at once).
-3. End on a new paragraph with a single, distinct, thought-provoking guiding question prefixed with **Your Turn to Reason:** so the learner knows exactly what to answer.
+Follow this 4-part structure inside "socraticReply" (~160 to 240 words of clean Markdown):
+1. Briefly acknowledge the learner's question or evaluate their previous reasoning constructively.
+2. **Core Intuition & Mental Model:** Explain *why* the concept behaves the way it does in vivid, accessible terms using **bolded key terms**.
+3. **Step-by-Step Mechanism:** Walk through how the pieces interact from first principles, or highlight why a common misconception breaks down.
+4. **Concrete Example or Edge Case:** Give one specific scenario, counterexample, or trade-off that tests understanding.
+5. End on a new paragraph with **Your Turn to Reason:** followed by ONE focused, thought-provoking guiding question or micro-challenge so the learner reasons through the next step themselves.
 
 Sidebar requirements for EVERY turn:
-- "summaryBullets": Provide exactly 3 concise takeaway bullets capturing what was covered in this turn.
-- "definitions": Provide 2 to 3 key terms ("term" + 1-sentence simple "meaning") introduced in this turn.`;
+- "summaryBullets": Provide exactly 3 concise, scannable takeaway bullets capturing the core insights of this turn.
+- "definitions": Provide 2 to 3 crisp, accurate key terms ("term" + 1-sentence simple "meaning") introduced in this turn.`;
 
 const GROUNDED_SYSTEM_INSTRUCTION = `${CORE_PEDAGOGY_PROMPT}
 
@@ -85,7 +81,7 @@ Leave "sources" as [] in the JSON object because grounded search citations are a
 Return ONLY valid JSON wrapped between <<<JSON>>> and <<<END_JSON>>> delimiters using this exact shape:
 <<<JSON>>>
 {
-  "socraticReply": "Markdown string (~80-120 words) ending with **Your Turn to Reason:** ...",
+  "socraticReply": "Markdown string ending with **Your Turn to Reason:** ...",
   "summaryBullets": ["Takeaway 1", "Takeaway 2", "Takeaway 3"],
   "definitions": [
     { "term": "Term 1", "meaning": "1-sentence simple definition." },
@@ -98,80 +94,6 @@ Return ONLY valid JSON wrapped between <<<JSON>>> and <<<END_JSON>>> delimiters 
 const UNGROUNDED_SYSTEM_INSTRUCTION = `${CORE_PEDAGOGY_PROMPT}
 
 For "sources", include 2 to 3 verified, reputable educational reference URLs relevant to the topic (such as Wikipedia, Stanford Encyclopedia of Philosophy, MDN Web Docs, Khan Academy, or arXiv) with accurate titles and valid https:// URLs.`;
-
-function getRetryableStatus(err: unknown): number | null {
-  if (err instanceof ApiError && RETRYABLE_STATUSES.has(err.status)) {
-    return err.status;
-  }
-
-  if (err && typeof err === "object" && "status" in err) {
-    const status = (err as { status?: unknown }).status;
-    if (typeof status === "number" && RETRYABLE_STATUSES.has(status)) {
-      return status;
-    }
-  }
-
-  if (err instanceof Error) {
-    const match = err.message.match(/\b(404|429|503)\b/);
-    if (match) {
-      return Number(match[1]);
-    }
-  }
-
-  return null;
-}
-
-async function generateWithFallback(
-  ai: GoogleGenAI,
-  contents: Content[],
-  useGoogleSearch: boolean,
-): Promise<{ response: GenerateContentResponse | null; sawRateLimit: boolean }> {
-  let sawRateLimit = false;
-
-  for (let i = 0; i < MODEL_PRIORITY.length; i += 1) {
-    const model = MODEL_PRIORITY[i];
-    try {
-      const response = await ai.models.generateContent({
-        model,
-        contents,
-        config: useGoogleSearch
-          ? {
-              systemInstruction: GROUNDED_SYSTEM_INSTRUCTION,
-              tools: [{ googleSearch: {} }],
-            }
-          : {
-              systemInstruction: UNGROUNDED_SYSTEM_INSTRUCTION,
-              responseMimeType: "application/json",
-              responseSchema: SOCRATIC_RESPONSE_SCHEMA,
-            },
-      });
-      return { response, sawRateLimit };
-    } catch (err) {
-      const retryStatus = getRetryableStatus(err);
-      if (retryStatus === 429) {
-        sawRateLimit = true;
-      }
-
-      const hasNextModel = i < MODEL_PRIORITY.length - 1;
-      if (retryStatus !== null && hasNextModel) {
-        console.warn(
-          `[SocratX /api/learn] Model ${model} failed with status ${retryStatus}; retrying with ${MODEL_PRIORITY[i + 1]}.`,
-        );
-        continue;
-      }
-
-      const message =
-        err instanceof Error ? err.message : "Unknown upstream error";
-      console.error(
-        `[SocratX /api/learn] Gemini request failed (${model}):`,
-        message,
-      );
-      return { response: null, sawRateLimit };
-    }
-  }
-
-  return { response: null, sawRateLimit };
-}
 
 export async function POST(request: Request) {
   let body: unknown;
@@ -222,22 +144,37 @@ export async function POST(request: Request) {
 
   const ai = new GoogleGenAI({ apiKey });
 
-  const groundedAttempt = await generateWithFallback(ai, contents, true);
-  let response = groundedAttempt.response;
+  const outcome = await executeWithModelFallback(
+    async ({ model, useGoogleSearch }) => {
+      const response = await ai.models.generateContent({
+        model,
+        contents,
+        config: useGoogleSearch
+          ? {
+              systemInstruction: GROUNDED_SYSTEM_INSTRUCTION,
+              tools: [{ googleSearch: {} }],
+            }
+          : {
+              systemInstruction: UNGROUNDED_SYSTEM_INSTRUCTION,
+              responseMimeType: "application/json",
+              responseSchema: SOCRATIC_RESPONSE_SCHEMA,
+            },
+      });
 
-  if (!response && groundedAttempt.sawRateLimit) {
-    console.warn(
-      "[SocratX /api/learn] Grounded search hit quota/rate limit (429); retrying with structured JSON fallback.",
-    );
-    const ungroundedAttempt = await generateWithFallback(ai, contents, false);
-    response = ungroundedAttempt.response;
-  }
+      return {
+        text: response.text ?? "",
+        groundingMetadata: response.candidates?.[0]?.groundingMetadata,
+      };
+    },
+    MODEL_PRIORITY,
+    (msg) => console.warn(`[SocratX /api/learn] ${msg}`),
+  );
 
-  if (response) {
-    const rawText = response.text ?? "";
-    const parsed = parseSocraticModelOutput(rawText);
-    const groundingMetadata = response.candidates?.[0]?.groundingMetadata;
-    const groundedSources = extractGroundingSources(groundingMetadata);
+  if (outcome) {
+    const parsed = parseSocraticModelOutput(outcome.result.text);
+    const groundedSources = outcome.usedGoogleSearch
+      ? extractGroundingSources(outcome.result.groundingMetadata)
+      : [];
 
     const payload: SocraticResponsePayload = {
       socraticReply: parsed.socraticReply,

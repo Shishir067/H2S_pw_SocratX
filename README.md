@@ -10,8 +10,8 @@ SocratX replaces passive, wall-of-text AI responses with an active **Socratic Le
 
 Traditional AI chat interfaces encourage passive skimming and cognitive offloading. SocratX shifts the Human-AI interaction loop from *answer consumption* to *active reasoning*:
 
-1. **Verified Search Grounding:** Every turn queries Gemini (`gemini-3.5-flash-lite`, with automatic fallback to `gemini-3.1-flash-lite` and `gemini-3-flash-preview`) with Google Search grounding (`tools: [{ googleSearch: {} }]`) and extracts `groundingMetadata.groundingChunks` into clickable external citations (falling back to strict `responseSchema` structured JSON if Search grounding quota is exhausted).
-2. **Socratic Pedagogy:** Instead of dumping an encyclopedia entry, the tutor acknowledges your thinking, gives a 2–3 sentence surface hook, and poses **exactly one** guiding question to deepen intuition.
+1. **Verified Search Grounding:** Every turn attempts Google Search grounding (`tools: [{ googleSearch: {} }]`) once on the first available Gemini 4 / Gemini 3 model (`gemini-4-hydrogen` → `gemini-4-neon` → `gemini-4-carbon` → `gemini-3.8-flash` → `gemini-3-flash-preview` → `gemini-3.5-flash-lite` → `gemini-3.1-flash-lite`) and extracts `groundingMetadata.groundingChunks`, or immediately falls back to strict `responseSchema` structured JSON across the remaining models if grounding hits `429`/unsupported.
+2. **Socratic Pedagogy:** Instead of dumping passive walls of text, the tutor walks through **Core Intuition & Mental Model**, **Step-by-Step Mechanism**, and a **Concrete Example or Edge Case**, ending with **Your Turn to Reason:** and one focused guiding question.
 3. **Split-Screen Cognitive Workspace:**
    - **Left Pane (65%):** Accessible Socratic Chat Arena with starter concept chips, `aria-live="polite"` updates, and keyboard-first submission (`Enter` to send, `Shift+Enter` for newline).
    - **Right Pane (35%):** Live Knowledge Companion with **Verified Sources**, **Key Definitions**, and a **Rolling Summary** that accumulates across turns.
@@ -22,7 +22,7 @@ Traditional AI chat interfaces encourage passive skimming and cognitive offloadi
 
 - **Framework:** Next.js 15 (App Router) + React 19 + TypeScript
 - **Styling:** Tailwind CSS v4 (WCAG AA high-contrast palette, semantic `<header>`, `<main>`, `<aside>`)
-- **AI SDK:** `@google/genai` (resilient multi-model fallback: `gemini-3.5-flash-lite` → `gemini-3.1-flash-lite` → `gemini-3-flash-preview` + Google Search grounding & structured JSON fallback)
+- **AI SDK:** `@google/genai` (Gemini 4 & 3 prioritized fallback: `gemini-4-hydrogen` → `gemini-4-neon` → `gemini-4-carbon` → `gemini-3.8-flash` → `gemini-3-flash-preview` → `gemini-3.5-flash-lite` → `gemini-3.1-flash-lite` + single-attempt Google Search grounding & structured JSON fallback)
 - **Testing:** Node.js native test runner (`node --import tsx --test "src/**/*.test.ts"`)
 
 ---
